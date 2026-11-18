@@ -1186,6 +1186,32 @@ mod test {
     }
 
     #[test]
+    fn snapshot_splitting_text_after_first_char() {
+        // https://github.com/y-crdt/y-crdt/issues/771
+        let d1 = Doc::with_options(Options {
+            client_id: ClientID::new(1),
+            skip_gc: true,
+            ..Options::default()
+        });
+        let txt1 = d1.get_or_insert_text("text");
+        txt1.insert(&mut d1.transact_mut(), 0, "h");
+        let snapshot = d1.transact_mut().snapshot();
+        txt1.insert(&mut d1.transact_mut(), 1, "llo");
+
+        let mut encoder = EncoderV1::new();
+        d1.transact_mut()
+            .encode_state_from_snapshot(&snapshot, &mut encoder)
+            .unwrap();
+        let update = Update::decode_v1(&encoder.to_vec()).unwrap();
+
+        let d2 = Doc::with_client_id(2);
+        let txt2 = d2.get_or_insert_text("text");
+        d2.transact_mut().apply_update(update).unwrap();
+
+        assert_eq!(txt2.get_string(&d2.transact()), "h".to_string());
+    }
+
+    #[test]
     fn snapshot_non_splitting_text() {
         let mut options = Options::default();
         options.skip_gc = true;
