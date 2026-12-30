@@ -21,6 +21,7 @@ use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// Store is a core element of a document. It contains all of the information, like block store
@@ -437,6 +438,7 @@ impl DocStore {
         store.parent = parent;
         DocStore(Arc::new(StoreInner {
             options,
+            keep_formatting_before_types: AtomicBool::new(false),
             store: RwLock::new(store),
         }))
     }
@@ -508,6 +510,8 @@ impl DocStore {
 #[derive(Debug)]
 pub(crate) struct StoreInner {
     options: ArcSwap<Options>,
+    /// See [Doc::keep_formatting_before_types].
+    pub(crate) keep_formatting_before_types: AtomicBool,
     store: RwLock<Store>,
 }
 

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::fmt::Formatter;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::Ordering;
 
 /// A shared data type used for collaborative text editing. It enables multiple users to add and
 /// remove chunks of text in efficient manner. This type is internally represented as a mutable
@@ -1055,9 +1056,12 @@ fn clean_format_gap(
     start_attrs: &Attrs,
     end_attrs: &mut Attrs,
 ) -> u32 {
+    let inner = &txn.doc().store().0;
+    let stop_at_types = inner.keep_formatting_before_types.load(Ordering::Relaxed);
     while let Some(item) = end.as_deref() {
         match &item.content {
             ItemContent::String(_) | ItemContent::Embed(_) => break,
+            ItemContent::Type(_) if stop_at_types => break,
             ItemContent::Format(key, value) if !item.is_deleted() => {
                 update_current_attributes(end_attrs, key.as_ref(), value);
             }
@@ -2191,6 +2195,28 @@ mod test {
 
             assert_eq!(txt2.get_string(&d2.transact()), "yzb".to_string());
             assert_eq!(delta2.swap(None), expected);
+        }
+    }
+
+    #[test]
+    fn removed_text_takes_the_formatting_of_a_type_behind_it_unless_it_is_kept() {
+        for keep in [false, true] {
+            let doc = Doc::with_client_id(1);
+            doc.keep_formatting_before_types(keep);
+            let text = doc.get_or_insert_text("text");
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, "abc");
+            text.insert_embed(&mut txn, 2, crate::MapPrelim::default());
+            let bold = Attrs::from([(Arc::from("bold"), Any::from(true))]);
+            let italic = Attrs::from([(Arc::from("italic"), Any::from(true))]);
+            // Only formatting in front of the removed text starts the clean-up.
+            text.format(&mut txn, 0, 1, italic);
+            text.format(&mut txn, 1, 2, bold.clone());
+            text.remove_range(&mut txn, 1, 1);
+            let diff = text.diff(&txn, YChange::identity);
+            let map = diff.iter().find(|part| matches!(part.insert, Out::YMap(_)));
+            let formatting = map.unwrap().attributes.as_deref();
+            assert_eq!(formatting, keep.then_some(&bold));
         }
     }
 

@@ -16,6 +16,7 @@ use crate::{Any, Subscription};
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fmt::Formatter;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// A Yrs document type. Documents are the most important units of collaborative resources management.
@@ -245,6 +246,20 @@ impl Doc {
     /// Default value: `true`.
     pub fn should_load(&self) -> bool {
         self.store.options().should_load
+    }
+
+    /// Sets whether removing text through this replica keeps the formatting of the nested shared
+    /// types behind it, as Yjs does. Otherwise the formatting behind the removed text is cleaned up
+    /// to the next string or embed, which can take away that of the types in between.
+    ///
+    /// This is no part of the document: replicas that edit the same one can differ in it.
+    ///
+    /// Default: `false`.
+    pub fn keep_formatting_before_types(&self, keep: bool) {
+        let store = &self.store.0;
+        store
+            .keep_formatting_before_types
+            .store(keep, Ordering::Relaxed);
     }
 
     /// Returns encoding used to count offsets and lengths in text operations.
