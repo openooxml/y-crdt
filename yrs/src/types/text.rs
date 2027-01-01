@@ -963,6 +963,13 @@ fn minimize_attr_changes(pos: &mut ItemPosition, attrs: &Attrs) {
     }
 }
 
+/// The attributes in the order of their names: how many marks a later change writes depends on the order these lie in.
+fn by_name<K: Ord, V>(attrs: HashMap<K, V>) -> Vec<(K, V)> {
+    let mut attrs: Vec<_> = attrs.into_iter().collect();
+    attrs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    attrs
+}
+
 fn insert_attributes(
     this: BranchPtr,
     txn: &mut TransactionMut,
@@ -971,7 +978,7 @@ fn insert_attributes(
 ) -> Attrs {
     let mut negated_attrs = HashMap::with_capacity(attrs.len());
     let mut store = txn.store_mut();
-    for (k, v) in attrs {
+    for (k, v) in by_name(attrs) {
         let current_value = pos
             .current_attrs
             .as_ref()
@@ -1028,7 +1035,7 @@ fn insert_negated_attributes(
     }
 
     let mut store = txn.store_mut();
-    for (k, v) in attrs {
+    for (k, v) in by_name(attrs) {
         let client_id = store.client_id;
         let parent = this.into();
         let item = Item::new(
@@ -2869,5 +2876,28 @@ mod test {
         let update = Update::decode_v1(bin.as_slice()).unwrap();
         txn.apply_update(update).unwrap();
         assert_eq!(txt.get_string(&txn), "ab");
+    }
+
+    #[test]
+    fn formatting_writes_the_same_marks_whatever_was_formatted_before() {
+        let attrs = |names: &[&str]| -> Attrs {
+            names
+                .iter()
+                .map(|name| ((*name).into(), Any::Bool(true)))
+                .collect()
+        };
+        let written: std::collections::HashSet<_> = (0..64)
+            .map(|_| {
+                let doc = Doc::with_client_id(1);
+                let text = doc.get_or_insert_text("text");
+                let mut txn = doc.transact_mut();
+                text.insert(&mut txn, 0, "abcdefgh");
+                text.format(&mut txn, 0, 4, attrs(&["bold", "italic", "strike"]));
+                text.format(&mut txn, 0, 6, attrs(&["bold"]));
+                text.insert_with_attributes(&mut txn, 7, "x", attrs(&["italic", "bold", "color"]));
+                txn.encode_state_as_update_v1(&StateVector::default())
+            })
+            .collect();
+        assert_eq!(written.len(), 1);
     }
 }
