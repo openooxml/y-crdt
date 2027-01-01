@@ -1503,7 +1503,7 @@ mod test {
         mb.insert(&mut b.transact_mut(), "k", "c");
         let keys = Arc::new(Mutex::new(None));
         let keys_c = keys.clone();
-        mr.observe("sub", move |txn, e| {
+        mr.observe_with("sub", move |txn, e| {
             *keys_c.lock().unwrap() = Some(e.keys(txn).clone());
         });
         let from_b = b
@@ -1544,7 +1544,7 @@ mod test {
 
         let events = Arc::new(AtomicU32::new(0));
         let events_c = events.clone();
-        nested_r.observe("sub", move |_, _| {
+        nested_r.observe_with("sub", move |_, _| {
             events_c.fetch_add(1, Ordering::SeqCst);
         });
         nested_a.insert(&mut a.transact_mut(), "y", 2); // 1:2

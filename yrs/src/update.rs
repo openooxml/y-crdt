@@ -1678,7 +1678,7 @@ mod test {
         let updates = Arc::new(Mutex::new(Vec::new()));
         let observe = |doc: &Doc| {
             let updates = updates.clone();
-            doc.observe_update_v1("test", move |tx, u| {
+            doc.observe_update_v1_with("test", move |tx, u| {
                 if tx.origin.is_none() {
                     updates.lock().unwrap().push(u.update.clone());
                 }

@@ -1031,7 +1031,7 @@ mod test {
             assert!(undo.can_undo() && undo.can_redo());
             let events = Arc::new(Mutex::new(Vec::new()));
             let observed = events.clone();
-            undo.observe_stack_cleared("selective-clear", move |event| {
+            undo.observe_stack_cleared_with("selective-clear", move |event| {
                 observed
                     .lock()
                     .unwrap()
