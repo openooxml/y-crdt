@@ -262,6 +262,12 @@ impl Doc {
             .store(keep, Ordering::Relaxed);
     }
 
+    /// Whether a position inside text keeps its offset when that text is undone and redone: here it
+    /// does, so a host needs no cut at such positions.
+    pub fn keeps_redone_offsets(&self) -> bool {
+        true
+    }
+
     /// Returns encoding used to count offsets and lengths in text operations.
     pub fn offset_kind(&self) -> OffsetKind {
         self.store.options().offset_kind
