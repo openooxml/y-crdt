@@ -1010,7 +1010,7 @@ mod test {
     use crate::updates::decoder::Decode;
     use crate::{
         any, Any, Array, ArrayPrelim, Doc, GetString, Map, MapPrelim, MapRef, Out, ReadTxn,
-        StateVector, Text, TextPrelim, TextRef, Transact, UndoManager, Update, Xml,
+        StateVector, Text, TextPrelim, TextRef, Transact, TransactionMut, UndoManager, Update, Xml,
         XmlElementPrelim, XmlElementRef, XmlFragment, XmlTextPrelim, ID,
     };
 
@@ -1923,6 +1923,57 @@ mod test {
 
         mgr.undo_blocking();
         assert_eq!(nested.len(&d1.transact()), 0);
+    }
+
+    #[test]
+    fn undo_in_a_redone_parent_reaches_everyone() {
+        fn setting(doc: &Doc, text: &TextRef) -> Option<Out> {
+            let txn = doc.transact();
+            let embed = text.diff(&txn, YChange::identity).remove(0).insert;
+            embed.cast::<MapRef>().unwrap().get(&txn, "k")
+        }
+        for rewritten in [false, true] {
+            let (d1, d2) = (Doc::with_client_id(1), Doc::with_client_id(2));
+            let (txt1, txt2) = (d1.get_or_insert_text("t"), d2.get_or_insert_text("t"));
+            let embed = MapPrelim::from([("k", "old")]);
+            let embed = txt1.insert_embed(&mut d1.transact_mut(), 0, embed);
+            let mut mgr = UndoManager::new();
+            mgr.expand_scope(&d1, &txt1);
+            embed.insert(&mut d1.transact_mut(), "k", "mine");
+            mgr.reset();
+            exchange_updates(&[&d1, &d2]);
+            let theirs = |change: &dyn Fn(&MapRef, &mut TransactionMut)| {
+                let mut txn = d2.transact_mut();
+                let embed = txt2.diff(&txn, YChange::identity).remove(0).insert;
+                change(&embed.cast::<MapRef>().unwrap(), &mut txn);
+                drop(txn);
+                exchange_updates(&[&d1, &d2]);
+            };
+            theirs(&|embed, txn| {
+                embed.remove(txn, "k");
+            });
+            txt1.remove_range(&mut d1.transact_mut(), 0, 1);
+            mgr.reset();
+            exchange_updates(&[&d1, &d2]);
+
+            assert!(mgr.undo_blocking());
+            exchange_updates(&[&d1, &d2]);
+            assert_eq!(setting(&d1, &txt1), None);
+            if rewritten {
+                theirs(&|embed, txn| {
+                    embed.insert(txn, "k", "theirs");
+                });
+            }
+            mgr.undo_blocking();
+            exchange_updates(&[&d1, &d2]);
+            let d3 = Doc::with_client_id(3);
+            let txt3 = d3.get_or_insert_text("t");
+            exchange_updates(&[&d1, &d3]);
+            let expected = Some(if rewritten { "theirs" } else { "old" }.into());
+            assert_eq!(setting(&d1, &txt1), expected);
+            assert_eq!(setting(&d2, &txt2), expected);
+            assert_eq!(setting(&d3, &txt3), expected);
+        }
     }
 
     #[test]

@@ -532,6 +532,10 @@ impl ItemPtr {
             if let Some(item) = &left {
                 if item.parent.as_branch() != Some(&parent_branch) {
                     left = parent_branch.map.get(sub).cloned();
+                    if left.is_some_and(|ptr| !ptr.is_deleted()) {
+                        // The redone parent has got another value since, which stays.
+                        return None;
+                    }
                 }
             }
         } else {
