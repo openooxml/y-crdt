@@ -439,17 +439,20 @@ impl Update {
             }
 
             // We have all missing ids, now find the items
-            if let Some(origin) = item.origin.as_ref() {
+            if let Some(origin) = item.follows() {
                 item.left = store
                     .blocks
-                    .get_item_clean_end(origin)
-                    .map(|slice| store.materialize(slice));
+                    .get_item_clean_end(&origin)
+                    .map(|slice| store.materialize(slice.with_whole_end()));
             }
 
             if let Some(origin) = item.right_origin.as_ref() {
+                // A place between the two halves of a character lies behind it, for everyone.
+                let behind = item.left.is_some();
                 item.right = store
                     .blocks
                     .get_item_clean_start(origin)
+                    .and_then(|slice| slice.with_whole_start(behind))
                     .map(|slice| store.materialize(slice));
             }
 

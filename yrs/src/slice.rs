@@ -107,6 +107,26 @@ impl ItemSlice {
         debug_assert!(start <= end);
         ItemSlice { ptr, start, end }
     }
+
+    /// This slice with its end moved behind a character it would cut in two.
+    pub(crate) fn with_whole_end(mut self) -> Self {
+        self.end += u32::from(self.ptr.cuts_character(self.end + 1));
+        self
+    }
+
+    /// This slice with its start moved `behind` a character it would cut in two, or in front of it.
+    /// `None` when nothing is left behind it.
+    pub(crate) fn with_whole_start(mut self, behind: bool) -> Option<Self> {
+        if self.ptr.cuts_character(self.start) {
+            self.start = if behind {
+                self.start + 1
+            } else {
+                self.start - 1
+            };
+        }
+        (self.start <= self.end).then_some(self)
+    }
+
     pub fn clock_start(&self) -> u32 {
         self.ptr.id.clock + self.start
     }

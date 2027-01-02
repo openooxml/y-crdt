@@ -340,16 +340,7 @@ impl BlockIter {
         } else {
             None
         };
-        let block = Item::new(
-            id,
-            left,
-            left.map(|ptr| ptr.last_id()),
-            right,
-            right.map(|r| *r.id()),
-            parent,
-            None,
-            content,
-        )?;
+        let block = Item::between(id, left, right, parent, None, content, &txn.store().blocks)?;
         let block_ptr = txn.integrate_item(block, 0);
 
         if let Some(remainder) = remainder {

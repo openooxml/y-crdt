@@ -597,15 +597,14 @@ impl ItemPtr {
 
         let next_clock = txn.store.get_local_state();
         let next_id = ID::new(txn.store.client_id, next_clock);
-        let mut redone_item = Item::new(
+        let mut redone_item = Item::between(
             next_id,
             left,
-            left.map(|p| p.last_id()),
             right,
-            right.map(|p| *p.id()),
             TypePtr::Branch(parent_branch),
             item.parent_sub.clone(),
             item.content.clone(),
+            &txn.store.blocks,
         )?;
         item.redone = Some(*redone_item.id());
         redone_item.info.set_keep();
@@ -684,6 +683,11 @@ impl ItemPtr {
             }
             if other.info.is_keep() {
                 self.info.set_keep();
+            }
+            if other.info.ends_in_halves() {
+                self.info.set_halves();
+            } else {
+                self.info.clear_halves();
             }
             self.right = other.right;
             true
@@ -887,6 +891,124 @@ impl Item {
         }
     }
 
+    /// Whether a split at `offset` falls between the two UTF-16 units of a character.
+    pub(crate) fn cuts_character(&self, offset: u32) -> bool {
+        if offset == 0 || offset >= self.len {
+            return false;
+        }
+        let ItemContent::String(text) = &self.content else {
+            return self.info.ends_in_halves() && offset == self.len - 1;
+        };
+        let mut end = 0;
+        for c in text.chars() {
+            end += c.len_utf16() as u32;
+            if end >= offset {
+                break;
+            }
+        }
+        end > offset
+    }
+
+    /// The units of the character that ends this item, when it has two of them.
+    fn halves_at_end(&self) -> Option<(ID, ID)> {
+        let two = match &self.content {
+            ItemContent::String(text) => text
+                .as_str()
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.len_utf16() == 2),
+            _ => self.info.ends_in_halves(),
+        };
+        let last = self.last_id();
+        two.then(|| (ID::new(last.client, last.clock - 1), last))
+    }
+
+    /// The unit this item follows. Earlier versions could name the second half of a character on
+    /// both sides of what they put at it: that stands in front of the second half.
+    pub(crate) fn follows(&self) -> Option<ID> {
+        let origin = self.origin?;
+        let both = self.right_origin == Some(origin) && origin.clock > 0;
+        Some(ID::new(origin.client, origin.clock - u32::from(both)))
+    }
+
+    /// A new item of this replica, to go between `left` and `right`. Everything it writes is made
+    /// here: letters, format marks, embeds, entries, and what an undo brings back.
+    ///
+    /// It follows the last unit of `left`. Where `right` stands inside the character that ends
+    /// `left`, it follows the first half of that character: behind the second half it would stand
+    /// on the other side of `right`.
+    pub(crate) fn between(
+        id: ID,
+        left: Option<ItemPtr>,
+        right: Option<ItemPtr>,
+        parent: TypePtr,
+        parent_sub: Option<Arc<str>>,
+        content: ItemContent,
+        blocks: &BlockStore,
+    ) -> Option<Box<Item>> {
+        let inside = left.zip(right).and_then(|(left, right)| {
+            let halves = left.halves_at_end()?;
+            let mut inside = HashSet::new();
+            right
+                .stands_inside(&left, halves, &mut inside, blocks)
+                .then_some(halves.0)
+        });
+        let origin = inside.or_else(|| left.map(|left| left.last_id()));
+        let right_origin = right.map(|right| *right.id());
+        Item::new(
+            id,
+            left,
+            origin,
+            right,
+            right_origin,
+            parent,
+            parent_sub,
+            content,
+        )
+    }
+
+    /// Whether this item stands between the two halves of the character that ends `left`. Such
+    /// items directly follow `left`; `inside` holds those that are known to, and gets this one.
+    fn stands_inside(
+        &self,
+        left: &Item,
+        (first, second): (ID, ID),
+        inside: &mut HashSet<ItemPtr>,
+        blocks: &BlockStore,
+    ) -> bool {
+        // What stands in front of an item inside does so too. A right neighbor was there before
+        // the item that names it, so this comes to an end.
+        let mut passed = vec![ItemPtr::from(self)];
+        let in_front = loop {
+            let item = passed[passed.len() - 1];
+            let follows = item.follows();
+            if follows == Some(second) {
+                break false;
+            }
+            // The second half is an item that follows the first one.
+            let met_first = follows == Some(first) && item.id.client <= left.id.client;
+            if met_first || item.right_origin == Some(second) || inside.contains(&item) {
+                break true;
+            }
+            match item.right_origin.and_then(|id| blocks.get_item(&id)) {
+                Some(next) => passed.push(next),
+                None => break false,
+            }
+        };
+        if in_front {
+            inside.extend(passed);
+            return true;
+        }
+        let behind = self
+            .follows()
+            .and_then(|id| blocks.get_item(&id))
+            .is_some_and(|item| inside.contains(&item));
+        if behind {
+            inside.insert(ItemPtr::from(self));
+        }
+        behind
+    }
+
     /// Splits this item at `offset`, keeping what comes before it, and returns the rest as an item
     /// of its own, whose origin is this item's last ID.
     ///
@@ -901,6 +1023,8 @@ impl Item {
         let len = self.len;
         let content = self.content.splice(offset as usize, encoding).unwrap();
         self.len = offset;
+        let info = self.info;
+        self.info.clear_halves();
         Some(Box::new(Item {
             id: ID::new(client, clock + offset),
             len: len - offset,
@@ -911,7 +1035,7 @@ impl Item {
             content,
             parent: self.parent.clone(),
             parent_sub: self.parent_sub.clone(),
-            info: self.info.clone(),
+            info,
             redone: self.redone.map(|id| ID::new(id.client, id.clock + offset)),
         }))
     }
@@ -921,7 +1045,10 @@ impl Item {
         match (&self.left, &self.right) {
             (None, None) => true,                        // !target.left && !target.right
             (None, Some(right)) => right.left.is_some(), // !target.left && target.right.left !== null
-            (Some(left), _) => left.right != self.right, // target.left && target.left.right !== target.right
+            (Some(left), _) => {
+                left.right != self.right // target.left && target.left.right !== target.right
+                    || left.right.is_some() && left.halves_at_end().is_some()
+            }
         }
     }
 
@@ -945,21 +1072,61 @@ impl Item {
             parent.start
         };
 
+        let follows = self.follows();
         let mut left = self.left;
         let mut conflicting_items = HashSet::new();
         let mut items_before_origin = HashSet::new();
 
+        // A character is never split, so its second half is no item of its own. Where the left
+        // neighbor ends in one, its second half is met behind everything that stands inside it.
+        let halves = self
+            .left
+            .and_then(|left| Some((left, left.halves_at_end()?)));
+        let mut inside = HashSet::new();
+        let mut second_half = None;
+        if let Some((whole, (first, second))) = halves {
+            if follows == Some(first) {
+                second_half = Some((whole, second));
+            } else {
+                while let Some(item) = o
+                    .filter(|item| item.stands_inside(&whole, (first, second), &mut inside, blocks))
+                {
+                    left = Some(item);
+                    o = item.right;
+                }
+            }
+        }
+        let mut passed = left;
+
         // Let c in conflicting_items, b in items_before_origin
         // ***{origin}bbbb{this}{c,b}{c,b}{o}***
         // Note that conflicting_items is a subset of items_before_origin
-        while let Some(item) = o {
-            if self.right == Some(item) {
-                break;
+        loop {
+            if let Some((whole, second)) = second_half {
+                let first = follows.unwrap_or(second);
+                let halves = (first, second);
+                if !o.is_some_and(|o| o.stands_inside(&whole, halves, &mut inside, blocks)) {
+                    second_half = None;
+                    if self.right_origin == Some(second) {
+                        break;
+                    }
+                    items_before_origin.insert(whole);
+                    conflicting_items.insert(whole);
+                    if whole.id.client < self.id.client {
+                        left = passed;
+                        conflicting_items.clear();
+                    } else if whole.right_origin == self.right_origin {
+                        break;
+                    }
+                }
             }
+            let Some(item) = o.filter(|item| self.right != Some(*item)) else {
+                break;
+            };
             items_before_origin.insert(item);
             conflicting_items.insert(item);
 
-            if self.origin == item.origin {
+            if follows == item.follows() {
                 // case 1
                 if item.id.client < self.id.client {
                     left = Some(item);
@@ -970,9 +1137,7 @@ impl Item {
                     // the left of `item`, we can break here.
                     break;
                 } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
-            } else if let Some(origin_left) =
-                item.origin.as_ref().and_then(|id| blocks.get_item(id))
-            {
+            } else if let Some(origin_left) = item.follows().and_then(|id| blocks.get_item(&id)) {
                 if items_before_origin.contains(&origin_left) {
                     // case 2
                     if !conflicting_items.contains(&origin_left) {
@@ -985,6 +1150,7 @@ impl Item {
             } else {
                 break;
             }
+            passed = Some(item);
             o = item.right;
         }
         self.left = left;
@@ -1192,6 +1358,10 @@ impl ItemPosition {
 /// Bit flag (9st bit) for item that is linked by Weak Link references
 const ITEM_FLAG_LINKED: u16 = 0b0001_0000_0000;
 
+/// Bit flag (5th bit) for an item without its text, which ended in a character of two UTF-16 units.
+/// Other items can name a place inside of it. Only this replica knows it.
+const ITEM_FLAG_HALVES: u16 = 0b0001_0000;
+
 /// Bit flag (4th bit) for a marked item - not used atm.
 const ITEM_FLAG_MARKED: u16 = 0b0000_1000;
 
@@ -1232,6 +1402,21 @@ impl ItemFlags {
     #[inline]
     fn check(&self, value: u16) -> bool {
         self.0 & value == value
+    }
+
+    #[inline]
+    fn ends_in_halves(&self) -> bool {
+        self.check(ITEM_FLAG_HALVES)
+    }
+
+    #[inline]
+    fn set_halves(&mut self) {
+        self.set(ITEM_FLAG_HALVES)
+    }
+
+    #[inline]
+    fn clear_halves(&mut self) {
+        self.clear(ITEM_FLAG_HALVES)
     }
 
     #[inline]
@@ -1576,6 +1761,9 @@ impl Item {
             if parent_gc {
                 collector.mark(&self.id);
             } else {
+                if self.halves_at_end().is_some() {
+                    self.info.set_halves();
+                }
                 self.content = ItemContent::Deleted(len);
                 self.info.clear_countable();
             }

@@ -990,15 +990,14 @@ fn insert_attributes(
 
             let client_id = store.client_id;
             let parent = this.into();
-            let item = Item::new(
+            let item = Item::between(
                 ID::new(client_id, store.blocks.get_clock(&client_id)),
-                pos.left.clone(),
-                pos.left.map(|ptr| ptr.last_id()),
-                pos.right.clone(),
-                pos.right.map(|ptr| ptr.id().clone()),
+                pos.left,
+                pos.right,
                 parent,
                 None,
                 ItemContent::Format(k, v.into()),
+                &store.blocks,
             )
             .unwrap();
             let item_ptr = txn.integrate_item(item, 0);
@@ -1038,15 +1037,14 @@ fn insert_negated_attributes(
     for (k, v) in by_name(attrs) {
         let client_id = store.client_id;
         let parent = this.into();
-        let item = Item::new(
+        let item = Item::between(
             ID::new(client_id, store.blocks.get_clock(&client_id)),
-            pos.left.clone(),
-            pos.left.map(|ptr| ptr.last_id()),
-            pos.right.clone(),
-            pos.right.map(|ptr| ptr.id().clone()),
+            pos.left,
+            pos.right,
             parent,
             None,
             ItemContent::Format(k, v.into()),
+            &store.blocks,
         )
         .unwrap();
         let item_ptr = txn.integrate_item(item, 0);
@@ -3016,6 +3014,223 @@ mod test {
             }
             exchange_updates(&[&d1, &d2]);
             assert_eq!(t2.get_string(&d2.transact()), expected);
+        }
+    }
+
+    #[test]
+    fn a_change_from_elsewhere_cuts_no_character() {
+        // a=0, 😀=1..3, b=3 from client 1; each of the others puts a letter between the two halves.
+        let letter = |client: u8, letter: u8| vec![1, 1, client, 0, 0xc4, 1, 1, 1, 2, 1, letter, 0];
+        let removal = |clock: u8| vec![0, 1, 1, 1, clock, 1];
+        let play = |updates: &[Vec<u8>]| {
+            let doc = Doc::with_client_id(1);
+            let text = doc.get_or_insert_text("t");
+            text.insert(&mut doc.transact_mut(), 0, "a😀b");
+            for update in updates {
+                let update = Update::decode_v1(update).unwrap();
+                doc.transact_mut().apply_update(update).unwrap();
+            }
+            let state = doc
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            let opened = Doc::with_client_id(9);
+            let seen = opened.get_or_insert_text("t");
+            let mut txn = opened.transact_mut();
+            txn.apply_update(Update::decode_v1(&state).unwrap())
+                .unwrap();
+            assert_eq!(seen.get_string(&txn), text.get_string(&doc.transact()));
+            seen.get_string(&txn)
+        };
+        let (x, y) = (letter(2, b'x'), letter(3, b'y'));
+        assert_eq!(play(&[x.clone()]), "a😀xb");
+        assert_eq!(play(&[x.clone(), y.clone()]), "a😀xyb");
+        assert_eq!(play(&[y.clone(), x.clone()]), "a😀xyb");
+        // version 0.27 could name the second half on both sides
+        let both = vec![1, 1, 5, 0, 0xc4, 1, 2, 1, 2, 1, b'w', 0];
+        assert_eq!(play(&[both.clone()]), "a😀wb");
+        assert_eq!(play(&[both.clone(), x.clone()]), "a😀xwb");
+        assert_eq!(play(&[x.clone(), both]), "a😀xwb");
+        // client 4 puts a letter behind the character, as everybody sees it
+        let behind = vec![1, 1, 4, 0, 0xc4, 1, 2, 1, 3, 1, b'z', 0];
+        for order in [[&x, &y, &behind], [&behind, &y, &x], [&y, &behind, &x]] {
+            assert_eq!(play(&order.map(Clone::clone)), "a😀xyzb");
+        }
+        // whatever two sessions put there, and in front of each other, in every order of arrival
+        let in_front = |client: u8, half: u8, other: u8| {
+            vec![1, 1, client, 0, 0xc4, 1, half, other, 0, 1, b'q', 0]
+        };
+        let (x3, s5, q9) = (letter(3, b'x'), letter(5, b's'), in_front(9, 1, 3));
+        for order in [[&x3, &s5, &q9], [&x3, &q9, &s5], [&s5, &x3, &q9]] {
+            assert_eq!(play(&order.map(Clone::clone)), "a😀qxsb");
+        }
+        let (x2, y9, q12) = (letter(2, b'x'), letter(9, b'y'), in_front(12, 2, 2));
+        for order in [[&x2, &y9, &q12], [&x2, &q12, &y9], [&y9, &x2, &q12]] {
+            assert_eq!(play(&order.map(Clone::clone)), "a😀xybq");
+        }
+        assert_eq!(play(&[x2, q12, removal(1)]), "axbq");
+        // a letter between the character and what follows it, from a session that missed a unit
+        let (beyond, w8) = (
+            vec![1, 1, 7, 0, 0xc4, 1, 1, 1, 3, 1, b'v', 0],
+            letter(8, b'w'),
+        );
+        for order in [[&beyond, &w8], [&w8, &beyond]] {
+            assert_eq!(play(&order.map(Clone::clone)), "a😀wvb");
+        }
+        assert_eq!(play(&[removal(2)]), "a😀b");
+        assert_eq!(play(&[removal(1)]), "ab");
+        assert_eq!(play(&[removal(1), x.clone()]), "axb");
+        assert_eq!(play(&[x, removal(1), removal(2)]), "axb");
+    }
+
+    #[test]
+    fn a_letter_at_a_character_stands_where_it_was_typed() {
+        // Somebody else put x between the two halves of the character, and types y there as well.
+        let apply = |doc: &Doc, update: &[u8]| {
+            let update = Update::decode_v1(update).unwrap();
+            doc.transact_mut().apply_update(update).unwrap();
+        };
+        let state = |doc: &Doc| {
+            let txn = doc.transact();
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+        let inside = |client: u8, letter: u8| [1, 1, client, 0, 0xc4, 1, 1, 1, 2, 1, letter, 0];
+        for client in [1, 5, 12] {
+            let doc = Doc::with_options(Options {
+                skip_gc: true,
+                ..Options::with_client_id(ClientID::new(20 + client))
+            });
+            let text = doc.get_or_insert_text("t");
+            let mut undo = crate::UndoManager::new();
+            undo.expand_scope(&doc, &text);
+            let first = Doc::with_client_id(1);
+            first
+                .get_or_insert_text("t")
+                .insert(&mut first.transact_mut(), 0, "a😀b");
+            apply(&doc, &state(&first));
+            apply(&doc, &inside(4, b'x'));
+            // what whoever opens the document reads, with and without what was deleted
+            let agree = |want: &str| {
+                assert_eq!(text.get_string(&doc.transact()), want);
+                let relay = Doc::with_client_id(50);
+                let read = relay.get_or_insert_text("t");
+                apply(&relay, &state(&doc));
+                assert_eq!(read.get_string(&relay.transact()), want);
+                let opened = Doc::with_client_id(51);
+                let read = opened.get_or_insert_text("t");
+                apply(&opened, &state(&relay));
+                assert_eq!(read.get_string(&opened.transact()), want);
+            };
+            agree("a😀xb");
+            text.insert(&mut doc.transact_mut(), "a😀".len() as u32, "q");
+            agree("a😀qxb");
+            apply(&doc, &inside(2, b'y'));
+            agree("a😀yqxb");
+            undo.reset();
+            text.remove_range(&mut doc.transact_mut(), 1, "😀y".len() as u32);
+            agree("aqxb");
+            text.insert(&mut doc.transact_mut(), 1, "!");
+            agree("a!qxb");
+            undo.undo_blocking();
+            agree("a😀yqxb");
+            undo.redo_blocking();
+            agree("a!qxb");
+        }
+    }
+
+    #[test]
+    fn letters_in_front_of_each_other_wait_for_each_other() {
+        // client 7 writes two letters in the character of client 5, each in front of the other
+        let mut start = vec![1, 1, 5, 0, 4, 1, 1, b't', 5, b'a'];
+        start.extend("😀".bytes());
+        start.push(0);
+        let circle = vec![
+            1, 2, 7, 0, 0xC4, 5, 1, 7, 1, 1, b'x', 0xC4, 5, 1, 7, 0, 1, b'y', 0,
+        ];
+        let doc = Doc::with_client_id(9);
+        let text = doc.get_or_insert_text("t");
+        for update in [start, circle] {
+            let update = Update::decode_v1(&update).unwrap();
+            doc.transact_mut().apply_update(update).unwrap();
+        }
+        assert_eq!(text.get_string(&doc.transact()), "a😀");
+        for (at, want) in [(5, "a😀q"), (1, "aq😀q"), (6, "aq😀qq")] {
+            text.insert(&mut doc.transact_mut(), at, "q");
+            assert_eq!(text.get_string(&doc.transact()), want);
+        }
+    }
+
+    #[test]
+    fn marks_at_a_character_stand_where_they_were_set() {
+        // what client 5 wrote, in pieces that follow each other one unit early
+        let piece = |clock: u8, follows: u8, text: &str| {
+            let mut update = vec![1, 1, 5, clock, 0x84, 5, follows, text.len() as u8];
+            update.extend(text.bytes());
+            update.push(0);
+            update
+        };
+        let bold = || Attrs::from([(Arc::from("b"), Any::Bool(true))]);
+        let plain = || Attrs::from([(Arc::from("b"), Any::Null)]);
+        // (from, len, what is bold then), in units of "a😀bcd"
+        let places = [
+            (1, 2, "a[😀]bcd"),
+            (3, 2, "a😀[bc]d"),
+            (0, 3, "[a😀]bcd"),
+            (2, 0, "a😀bcd"),
+        ];
+        for (from, len, want) in places {
+            for keeps in [true, false] {
+                let doc = Doc::with_options(Options {
+                    skip_gc: keeps,
+                    ..Options::with_client_id(ClientID::new(9))
+                });
+                let text = doc.get_or_insert_text("t");
+                let mut start = vec![1, 1, 5, 0, 4, 1, 1, b't', 5, b'a'];
+                start.extend("😀".bytes());
+                start.push(0);
+                for update in [start, piece(3, 1, "b"), piece(4, 2, "cd")] {
+                    let update = Update::decode_v1(&update).unwrap();
+                    doc.transact_mut().apply_update(update).unwrap();
+                }
+                let look = |doc: &Doc, text: &TextRef| {
+                    let parts = text.diff(&doc.transact(), YChange::identity);
+                    let parts = parts.iter().map(|part| {
+                        let words = part.insert.clone().to_string(&doc.transact());
+                        let marked = part
+                            .attributes
+                            .as_ref()
+                            .is_some_and(|look| look.get("b") == Some(&Any::Bool(true)));
+                        if marked {
+                            format!("[{words}]")
+                        } else {
+                            words
+                        }
+                    });
+                    parts.collect::<String>()
+                };
+                let agree = |want: &str| {
+                    assert_eq!(look(&doc, &text), want);
+                    let opened = Doc::with_client_id(51);
+                    let read = opened.get_or_insert_text("t");
+                    let state = doc
+                        .transact()
+                        .encode_state_as_update_v1(&StateVector::default());
+                    let state = Update::decode_v1(&state).unwrap();
+                    opened.transact_mut().apply_update(state).unwrap();
+                    assert_eq!(look(&opened, &read), want);
+                };
+                // in bytes: a 0, 😀 1, b 5
+                let at = |unit: u32| if unit > 1 { unit + 2 } else { unit };
+                agree("a😀bcd");
+                if len > 0 {
+                    let bytes = at(from + len) - at(from);
+                    text.format(&mut doc.transact_mut(), at(from), bytes, bold());
+                    agree(want);
+                    text.format(&mut doc.transact_mut(), at(from), bytes, plain());
+                    agree("a😀bcd");
+                }
+                text.insert_with_attributes(&mut doc.transact_mut(), at(3), "q", bold());
+                agree("a😀[q]bcd");
+            }
         }
     }
 

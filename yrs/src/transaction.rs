@@ -652,13 +652,16 @@ impl<'doc> TransactionMut<'doc> {
                             // split the first item if necessary
                             if !block.is_deleted() && block.clock_start() < clock {
                                 if let Some(item) = block.as_item() {
-                                    if let Some(split) = self
-                                        .store
-                                        .blocks
-                                        .split_block_inner(item, clock - item.id.clock)
-                                    {
-                                        index += 1;
-                                        self.merge_blocks.push(*split.id());
+                                    // a character goes with its first half
+                                    let mut offset = clock - item.id.clock;
+                                    offset += u32::from(item.cuts_character(offset));
+                                    index += 1;
+                                    if offset < item.len() {
+                                        let blocks = &mut self.store.blocks;
+                                        if let Some(split) = blocks.split_block_inner(item, offset)
+                                        {
+                                            self.merge_blocks.push(*split.id());
+                                        }
                                     }
                                     blocks = self.store.blocks.get_client_mut(client).unwrap();
                                 }
@@ -671,12 +674,13 @@ impl<'doc> TransactionMut<'doc> {
                                 if block.clock_start() < clock_end {
                                     if !block.is_deleted() {
                                         if let Some(item) = block.as_item() {
-                                            if item.id.clock + item.len() > clock_end {
-                                                if let Some(split) =
-                                                    self.store.blocks.split_block_inner(
-                                                        item,
-                                                        clock_end - item.id.clock,
-                                                    )
+                                            let mut offset = clock_end - item.id.clock;
+                                            offset += u32::from(item.cuts_character(offset));
+                                            if offset < item.len() {
+                                                if let Some(split) = self
+                                                    .store
+                                                    .blocks
+                                                    .split_block_inner(item, offset)
                                                 {
                                                     if item.info.is_linked() {
                                                         if let Some(links) =
@@ -897,35 +901,22 @@ impl<'doc> TransactionMut<'doc> {
         value: T,
         parent_sub: Option<Arc<str>>,
     ) -> Option<ItemPtr> {
-        let (left, right, origin, id) = {
-            let store = self.store_mut();
-            let left = pos.left;
-            let right = pos.right;
-            let origin = if let Some(item) = pos.left.as_deref() {
-                Some(item.last_id())
-            } else {
-                None
-            };
-            let client_id = store.client_id;
-            let id = ID::new(client_id, store.get_local_state());
-
-            (left, right, origin, id)
-        };
+        let store = self.store();
+        let id = ID::new(store.client_id, store.get_local_state());
         let (mut content, remainder) = value.into_content(self);
         let inner_ref = if let ItemContent::Type(inner_ref) = &mut content {
             Some(BranchPtr::from(inner_ref))
         } else {
             None
         };
-        let mut block = Item::new(
+        let block = Item::between(
             id,
-            left,
-            origin,
-            right,
-            right.map(|r| r.id().clone()),
+            pos.left,
+            pos.right,
             pos.parent.clone(),
             parent_sub,
             content,
+            &self.store.blocks,
         )?;
         let block_ptr = self.integrate_item(block, 0);
 
