@@ -3049,7 +3049,15 @@ mod test {
         let both = vec![1, 1, 5, 0, 0xc4, 1, 2, 1, 2, 1, b'w', 0];
         assert_eq!(play(&[both.clone()]), "a😀wb");
         assert_eq!(play(&[both.clone(), x.clone()]), "a😀xwb");
-        assert_eq!(play(&[x.clone(), both]), "a😀xwb");
+        assert_eq!(play(&[x.clone(), both.clone()]), "a😀xwb");
+        // in front of the second half also where the character is gone, and its halves apart
+        let x8 = letter(8, b'x');
+        for order in [[&both, &x8], [&x8, &both]] {
+            let mut order = order.map(Clone::clone).to_vec();
+            assert_eq!(play(&order), "a😀wxb");
+            order.extend([removal(1), removal(2)]);
+            assert_eq!(play(&order), "awxb");
+        }
         // client 4 puts a letter behind the character, as everybody sees it
         let behind = vec![1, 1, 4, 0, 0xc4, 1, 2, 1, 3, 1, b'z', 0];
         for order in [[&x, &y, &behind], [&behind, &y, &x], [&y, &behind, &x]] {
@@ -3135,6 +3143,18 @@ mod test {
             undo.redo_blocking();
             agree("a!qxb");
         }
+    }
+
+    #[test]
+    fn a_letter_with_one_neighbor_on_both_sides_stands_behind_it() {
+        // client 5 writes "a", then "b" in front of it; client 7 names "b" on both sides
+        let mut update = vec![2, 2, 5, 0, 4, 1, 1, b't', 1, b'a', 0x44, 5, 0, 1, b'b'];
+        update.extend([1, 7, 0, 0xC4, 5, 1, 5, 1, 1, b'c', 0]);
+        let doc = Doc::with_client_id(9);
+        let text = doc.get_or_insert_text("t");
+        let update = Update::decode_v1(&update).unwrap();
+        doc.transact_mut().apply_update(update).unwrap();
+        assert_eq!(text.get_string(&doc.transact()), "bca");
     }
 
     #[test]

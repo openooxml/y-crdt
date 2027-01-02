@@ -923,12 +923,20 @@ impl Item {
         two.then(|| (ID::new(last.client, last.clock - 1), last))
     }
 
-    /// The unit this item follows. Earlier versions could name the second half of a character on
-    /// both sides of what they put at it: that stands in front of the second half.
-    pub(crate) fn follows(&self) -> Option<ID> {
+    /// The unit this item follows. An item can name one unit on both sides. Where that unit
+    /// directly follows the one before it, as the second half of a character does, the item stands
+    /// in front of it. Otherwise, as in the entry of a map, it follows that unit.
+    pub(crate) fn follows(&self, blocks: &BlockStore) -> Option<ID> {
         let origin = self.origin?;
-        let both = self.right_origin == Some(origin) && origin.clock > 0;
-        Some(ID::new(origin.client, origin.clock - u32::from(both)))
+        if self.right_origin != Some(origin) || origin.clock == 0 {
+            return Some(origin);
+        }
+        let before = ID::new(origin.client, origin.clock - 1);
+        let in_front = blocks.get_item(&origin).is_some_and(|neighbor| {
+            neighbor.parent_sub.is_none()
+                && (neighbor.id != origin || neighbor.origin == Some(before))
+        });
+        Some(if in_front { before } else { origin })
     }
 
     /// A new item of this replica, to go between `left` and `right`. Everything it writes is made
@@ -981,7 +989,7 @@ impl Item {
         let mut passed = vec![ItemPtr::from(self)];
         let in_front = loop {
             let item = passed[passed.len() - 1];
-            let follows = item.follows();
+            let follows = item.follows(blocks);
             if follows == Some(second) {
                 break false;
             }
@@ -1000,7 +1008,7 @@ impl Item {
             return true;
         }
         let behind = self
-            .follows()
+            .follows(blocks)
             .and_then(|id| blocks.get_item(&id))
             .is_some_and(|item| inside.contains(&item));
         if behind {
@@ -1072,7 +1080,7 @@ impl Item {
             parent.start
         };
 
-        let follows = self.follows();
+        let follows = self.follows(blocks);
         let mut left = self.left;
         let mut conflicting_items = HashSet::new();
         let mut items_before_origin = HashSet::new();
@@ -1126,7 +1134,7 @@ impl Item {
             items_before_origin.insert(item);
             conflicting_items.insert(item);
 
-            if follows == item.follows() {
+            if follows == item.follows(blocks) {
                 // case 1
                 if item.id.client < self.id.client {
                     left = Some(item);
@@ -1137,7 +1145,9 @@ impl Item {
                     // the left of `item`, we can break here.
                     break;
                 } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
-            } else if let Some(origin_left) = item.follows().and_then(|id| blocks.get_item(&id)) {
+            } else if let Some(origin_left) =
+                item.follows(blocks).and_then(|id| blocks.get_item(&id))
+            {
                 if items_before_origin.contains(&origin_left) {
                     // case 2
                     if !conflicting_items.contains(&origin_left) {

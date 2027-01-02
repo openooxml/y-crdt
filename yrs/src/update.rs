@@ -439,7 +439,7 @@ impl Update {
             }
 
             // We have all missing ids, now find the items
-            if let Some(origin) = item.follows() {
+            if let Some(origin) = item.follows(&store.blocks) {
                 item.left = store
                     .blocks
                     .get_item_clean_end(&origin)

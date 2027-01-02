@@ -668,6 +668,41 @@ mod test {
     use std::time::Duration;
 
     #[test]
+    fn an_entry_with_one_neighbor_on_both_sides_stays_in_its_map() {
+        // A list "m" holds a map, its "key" is "first"; the next value names that one on both sides.
+        let mut update = vec![1, 3, 7, 0, 7, 1, 1, b'm', 1, 0x28, 0, 7, 0, 3];
+        update.extend(b"key");
+        update.extend([1, 119, 5]);
+        update.extend(b"first");
+        update.extend([0xE8, 7, 1, 7, 1, 1, 120, 0]);
+        let doc = Doc::with_client_id(9);
+        let list = doc.get_or_insert_array("m");
+        let mut txn = doc.transact_mut();
+        txn.apply_update(Update::decode_v1(&update).unwrap())
+            .unwrap();
+        let map = list.get(&txn, 0).unwrap().cast::<MapRef>().unwrap();
+        assert_eq!(list.len(&txn), 1);
+        assert_eq!(map.to_json(&txn), any!({"key": true}));
+    }
+
+    #[test]
+    fn an_entry_that_names_the_second_value_on_both_sides_takes_its_place() {
+        // the root "m" has an entry "key": "one", then "two" over it, then a value that names "two"
+        let mut update = vec![1, 3, 7, 0, 0x28, 1, 1, b'm', 3];
+        update.extend(b"key");
+        update.extend([1, 119, 3]);
+        update.extend(b"one");
+        update.extend([0xA8, 7, 0, 1, 119, 3]);
+        update.extend(b"two");
+        update.extend([0xE8, 7, 1, 7, 1, 1, 120, 0]);
+        let doc = Doc::with_client_id(9);
+        let map = doc.get_or_insert_map("m");
+        let update = Update::decode_v1(&update).unwrap();
+        doc.transact_mut().apply_update(update).unwrap();
+        assert_eq!(map.to_json(&doc.transact()), any!({"key": true}));
+    }
+
+    #[test]
     fn map_basic() {
         let d1 = Doc::with_client_id(1);
         let m1 = d1.get_or_insert_map("map");
